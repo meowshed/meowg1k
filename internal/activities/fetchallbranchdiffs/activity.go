@@ -1,0 +1,106 @@
+/*
+Copyright © 2025 Andrew Vasilyev <me@retran.me>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package fetchallbranchdiffs implements a parent activity that fetches branch diffs for multiple files in parallel.
+package fetchallbranchdiffs
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/retran/meowg1k/internal/activities/fetchbranchfilediff"
+	"github.com/retran/meowg1k/internal/domain/git"
+	"github.com/retran/meowg1k/pkg/executor"
+	"github.com/retran/meowg1k/pkg/future"
+)
+
+// Input defines the input structure for the FetchAllBranchDiffs activity.
+type Input struct {
+	Files        []string
+	TargetBranch string
+}
+
+// Output defines the output structure for the FetchAllBranchDiffs activity.
+type Output struct {
+	Changes []*git.FileChange
+}
+
+// Factory creates instances of the FetchAllBranchDiffs activity with injected dependencies.
+type Factory struct {
+	branchFileDiffActivityFactory executor.ActivityFactory[*fetchbranchfilediff.Input, *git.FileChange]
+}
+
+// Compile-time check to ensure Factory implements ActivityFactory interface
+var _ executor.ActivityFactory[*Input, *Output] = (*Factory)(nil)
+
+// NewFactory creates a new FetchAllBranchDiffs activity factory with the provided branch file diff activity factory.
+func NewFactory(branchFileDiffActivityFactory executor.ActivityFactory[*fetchbranchfilediff.Input, *git.FileChange]) (*Factory, error) {
+	if branchFileDiffActivityFactory == nil {
+		return nil, fmt.Errorf("branch file diff activity factory cannot be nil")
+	}
+
+	return &Factory{
+		branchFileDiffActivityFactory: branchFileDiffActivityFactory,
+	}, nil
+}
+
+// NewActivity creates and returns the FetchAllBranchDiffs activity function with added progress reporting.
+func (f *Factory) NewActivity() executor.Activity[*Input, *Output] {
+	return func(ctx context.Context, executorCtx *executor.Context, input *Input) (*Output, error) {
+		if f == nil {
+			return nil, fmt.Errorf("fetch all branch diffs factory is nil")
+		}
+
+		if input == nil {
+			return nil, fmt.Errorf("input cannot be nil")
+		}
+
+		executorCtx.SendRunning(fmt.Sprintf("Fetching branch diffs for %d files", len(input.Files)))
+
+		readChangesFutures := make([]*future.Future[*git.FileChange], 0, len(input.Files))
+		for _, file := range input.Files {
+			fetchBranchFileDiff := f.branchFileDiffActivityFactory.NewActivity()
+			fut := executor.ExecuteActivity[*fetchbranchfilediff.Input, *git.FileChange](
+				executorCtx.GetExecutor(),
+				ctx,
+				executorCtx,
+				file,
+				fetchBranchFileDiff,
+				&fetchbranchfilediff.Input{
+					Filename:     file,
+					TargetBranch: input.TargetBranch,
+				},
+			)
+			readChangesFutures = append(readChangesFutures, fut)
+		}
+
+		changesResults, errs := future.WaitAll(ctx, readChangesFutures...)
+		for i, err := range errs {
+			if err != nil {
+				return nil, fmt.Errorf("failed to read branch diff for file %d: %w", i, err)
+			}
+		}
+
+		changes := make([]*git.FileChange, 0, len(changesResults))
+		changes = append(changes, changesResults...)
+
+		executorCtx.SendCompleted(fmt.Sprintf("Fetched %d diffs", len(changes)))
+
+		return &Output{
+			Changes: changes,
+		}, nil
+	}
+}

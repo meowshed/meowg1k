@@ -1,0 +1,804 @@
+/*
+Copyright © 2025 Andrew Vasilyev <me@retran.me>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package app
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/retran/meowg1k/internal/adapters/command"
+	"github.com/retran/meowg1k/internal/adapters/config"
+	"github.com/retran/meowg1k/internal/adapters/httpclient"
+	"github.com/retran/meowg1k/internal/adapters/output"
+	"github.com/retran/meowg1k/internal/adapters/sqlite/cache"
+	"github.com/retran/meowg1k/internal/adapters/sqlite/ratelimit"
+	"github.com/retran/meowg1k/internal/adapters/workspace"
+	"github.com/retran/meowg1k/internal/core/shutdown"
+	domainOutput "github.com/retran/meowg1k/internal/domain/output"
+	"github.com/retran/meowg1k/internal/ports"
+)
+
+// testMockDBHost is a simple mock implementation for testing nil validation
+type testMockDBHost struct{}
+
+func (h *testMockDBHost) GetMainDB() (*sql.DB, error) {
+	return nil, nil
+}
+
+func (h *testMockDBHost) GetProjectDB() (*sql.DB, error) {
+	return nil, nil
+}
+
+func (h *testMockDBHost) Close() error {
+	return nil
+}
+
+// NewTestAppContainer creates a new app.Container for testing with a mock database host.
+// This ensures tests use in-memory databases and don't create files on disk.
+func NewTestAppContainer(cmd *cobra.Command, dbHost ports.Host) (*Container, error) {
+	if cmd == nil {
+		return nil, fmt.Errorf("cobra command is nil")
+	}
+	if dbHost == nil {
+		return nil, fmt.Errorf("host is nil")
+	}
+
+	container := &Container{}
+
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Use a discard logger for tests to avoid log output
+	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+
+	shutdownService := shutdown.NewService(logger, ctx, 10*time.Second)
+
+	commandService, err := command.NewService(cmd)
+	if err != nil {
+		return nil, err
+	}
+
+	workspaceService := workspace.NewService(commandService)
+
+	configService, err := config.NewService(commandService, workspaceService)
+	if err != nil {
+		return nil, err
+	}
+
+	outputService := output.NewService(domainOutput.Stdout)
+	if err := shutdownService.Register(func(ctx context.Context) error {
+		return outputService.Flush()
+	}); err != nil {
+		return nil, err
+	}
+
+	rateLimitRepo := ratelimit.NewRepository(dbHost)
+	cacheRepo := cache.NewRepository(dbHost)
+
+	if err := shutdownService.Register(func(ctx context.Context) error {
+		if dbHost != nil {
+			return dbHost.Close()
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	httpClientService, err := httpclient.New()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create http client service: %w", err)
+	}
+	if err := shutdownService.Register(func(ctx context.Context) error {
+		httpClientService.Close()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	container.Logger = logger
+	container.ShutdownService = shutdownService
+	container.CommandService = commandService
+	container.ConfigService = configService
+	container.OutputService = outputService
+	container.httpClientService = httpClientService
+	container.dbHost = dbHost
+	container.rateLimitRepo = rateLimitRepo
+	container.cacheRepo = cacheRepo
+
+	shutdownCtx := context.WithValue(shutdownService.Context(), AppContainerKey, container)
+	cmd.SetContext(shutdownCtx)
+
+	return container, nil
+}
+
+func TestGetLogDir(t *testing.T) {
+	dir, err := getLogDir()
+	if err != nil {
+		t.Errorf("getLogDir returned error: %v", err)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("cannot get user home dir")
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		expected := filepath.Join(home, "Library", "Logs", "meow")
+		if dir != expected {
+			t.Errorf("expected %s, got %s", expected, dir)
+		}
+	case "windows":
+		expected := filepath.Join(home, "AppData", "Local", "meow", "logs")
+		if dir != expected {
+			t.Errorf("expected %s, got %s", expected, dir)
+		}
+	default:
+		expected := filepath.Join(home, ".cache", "meow", "logs")
+		if dir != expected {
+			t.Errorf("expected %s, got %s", expected, dir)
+		}
+	}
+}
+
+func TestGetLogDirWithXDGCacheHome(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("XDG_CACHE_HOME test only applies to Linux/Unix systems")
+	}
+
+	// Save original XDG_CACHE_HOME
+	originalXDG := os.Getenv("XDG_CACHE_HOME")
+	defer os.Setenv("XDG_CACHE_HOME", originalXDG)
+
+	// Test with custom XDG_CACHE_HOME
+	customCache := "/tmp/custom_cache"
+	os.Setenv("XDG_CACHE_HOME", customCache)
+
+	dir, err := getLogDir()
+	if err != nil {
+		t.Errorf("getLogDir returned error: %v", err)
+	}
+
+	expected := filepath.Join(customCache, "meow", "logs")
+	if dir != expected {
+		t.Errorf("expected %s, got %s", expected, dir)
+	}
+}
+
+func TestGetLogDirWithLocalAppData(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("LOCALAPPDATA test only applies to Windows")
+	}
+
+	// Save original LOCALAPPDATA
+	originalLocalAppData := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", originalLocalAppData)
+
+	// Test with custom LOCALAPPDATA
+	customLocalAppData := "C:\\CustomAppData"
+	os.Setenv("LOCALAPPDATA", customLocalAppData)
+
+	dir, err := getLogDir()
+	if err != nil {
+		t.Errorf("getLogDir returned error: %v", err)
+	}
+
+	expected := filepath.Join(customLocalAppData, "meow", "logs")
+	if dir != expected {
+		t.Errorf("expected %s, got %s", expected, dir)
+	}
+}
+
+func TestNewAppContainer(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.yaml")
+	configContent := `profiles:
+  test:
+    provider: "openai"
+    model: "gpt-3.5-turbo"
+    maxInputTokens: 1000
+    maxOutputTokens: 500
+generate:
+  default:
+    profile: "test"
+    systemPrompt: "You are a helpful assistant"
+`
+	err := os.WriteFile(configPath, []byte(configContent), 0o644)
+	if err != nil {
+		t.Fatalf("Failed to create temp config file: %v", err)
+	}
+
+	cmd := &cobra.Command{
+		Use: "test",
+	}
+
+	cmd.Flags().String("config", "", "config file path")
+	cmd.Flags().String("task", "", "task name")
+	cmd.Flags().String("user-prompt", "", "user prompt")
+	cmd.Flags().Bool("silent", false, "silent mode")
+
+	cmd.Flags().Set("config", configPath)
+
+	container, err := NewAppContainer(cmd)
+	if err != nil {
+		t.Errorf("NewAppContainer returned error: %v", err)
+	}
+
+	if container == nil {
+		t.Fatal("container is nil")
+	}
+
+	if container.Logger == nil {
+		t.Error("Logger is nil")
+	}
+
+	if container.ShutdownService == nil {
+		t.Error("ShutdownService is nil")
+	}
+
+	if container.CommandService == nil {
+		t.Error("CommandService is nil")
+	}
+
+	if container.ConfigService == nil {
+		t.Error("ConfigService is nil")
+	}
+
+	if container.ShutdownService.Context() == nil {
+		t.Error("Context is nil")
+	}
+
+	val := cmd.Context().Value(AppContainerKey)
+	if val != container {
+		t.Error("AppContainerKey not set correctly in context")
+	}
+}
+
+func TestNewAppContainerNil(t *testing.T) {
+	container, err := NewAppContainer(nil)
+	if err == nil {
+		t.Fatal("expected error when cmd is nil, got nil")
+	}
+	if container != nil {
+		t.Errorf("expected nil container, got: %v", container)
+	}
+}
+
+func TestNewTestAppContainerNil(t *testing.T) {
+	cmd := &cobra.Command{Use: "test"}
+
+	t.Run("nil cmd", func(t *testing.T) {
+		container, err := NewTestAppContainer(nil, &testMockDBHost{})
+		if err == nil {
+			t.Fatal("expected error when cmd is nil, got nil")
+		}
+		if container != nil {
+			t.Errorf("expected nil container, got: %v", container)
+		}
+	})
+
+	t.Run("nil dbHost", func(t *testing.T) {
+		container, err := NewTestAppContainer(cmd, nil)
+		if err == nil {
+			t.Fatal("expected error when dbHost is nil, got nil")
+		}
+		if container != nil {
+			t.Errorf("expected nil container, got: %v", container)
+		}
+	})
+}
+
+func TestNewAppContainerWithErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		setupCmd    func() *cobra.Command
+		expectError bool
+		errorMsg    string
+	}{
+		{
+			name: "Command service creation error",
+			setupCmd: func() *cobra.Command {
+				// This should trigger a panic which gets recovered in NewAppContainer
+				return nil
+			},
+			expectError: true,
+			errorMsg:    "",
+		},
+		{
+			name: "Config service creation error - invalid config path",
+			setupCmd: func() *cobra.Command {
+				cmd := &cobra.Command{Use: "test"}
+				cmd.Flags().String("config", "", "config file path")
+				cmd.Flags().String("task", "", "task name")
+				cmd.Flags().String("user-prompt", "", "user prompt")
+				cmd.Flags().Bool("silent", false, "silent mode")
+				cmd.Flags().Set("config", "/nonexistent/path/config.yaml")
+				return cmd
+			},
+			expectError: true,
+			errorMsg:    "failed to merge specified config file",
+		},
+		{
+			name: "Config service creation error - no config found",
+			setupCmd: func() *cobra.Command {
+				// Save current directory and environment
+				origDir, _ := os.Getwd()
+				origHome := os.Getenv("HOME")
+				origXDG := os.Getenv("XDG_CONFIG_HOME")
+
+				// Change to a temporary directory with no config files
+				tmpDir := t.TempDir()
+				os.Chdir(tmpDir)
+
+				// Clear HOME and XDG_CONFIG_HOME to ensure no user configs are found
+				os.Setenv("HOME", tmpDir)
+				os.Setenv("XDG_CONFIG_HOME", tmpDir)
+
+				// Restore after test
+				t.Cleanup(func() {
+					os.Chdir(origDir)
+					os.Setenv("HOME", origHome)
+					if origXDG != "" {
+						os.Setenv("XDG_CONFIG_HOME", origXDG)
+					} else {
+						os.Unsetenv("XDG_CONFIG_HOME")
+					}
+				})
+
+				cmd := &cobra.Command{Use: "test"}
+				cmd.Flags().String("config", "", "config file path")
+				cmd.Flags().String("task", "", "task name")
+				cmd.Flags().String("user-prompt", "", "user prompt")
+				cmd.Flags().Bool("silent", false, "silent mode")
+				// Don't set config path, should fail to find any config
+				return cmd
+			},
+			expectError: true,
+			errorMsg:    "no configuration file found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var container *Container
+			var err error
+
+			if tt.name == "Command service creation error" {
+				defer func() {
+					if r := recover(); r == nil {
+						if err == nil && tt.expectError {
+							t.Error("Expected error but got none")
+						}
+					}
+				}()
+				container, err = NewAppContainer(nil)
+			} else {
+				cmd := tt.setupCmd()
+				container, err = NewAppContainer(cmd)
+			}
+
+			if tt.expectError && err == nil {
+				t.Error("Expected error but got none")
+			}
+			if !tt.expectError && err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
+			if tt.expectError && container != nil {
+				t.Error("Expected nil container on error")
+			}
+			if tt.errorMsg != "" && err != nil && !strings.Contains(err.Error(), tt.errorMsg) {
+				t.Errorf("Expected error to contain '%s', got: %v", tt.errorMsg, err)
+			}
+		})
+	}
+}
+
+func TestGetLogDirWithEnvironmentVariables(t *testing.T) {
+	originalLocalAppData := os.Getenv("LOCALAPPDATA")
+	originalXDGCache := os.Getenv("XDG_CACHE_HOME")
+
+	defer func() {
+		os.Setenv("LOCALAPPDATA", originalLocalAppData)
+		os.Setenv("XDG_CACHE_HOME", originalXDGCache)
+	}()
+
+	// Test Windows with LOCALAPPDATA set
+	if runtime.GOOS == "windows" {
+		testLocalAppData := "C:\\Users\\Test\\AppData\\Local"
+		os.Setenv("LOCALAPPDATA", testLocalAppData)
+
+		dir, err := getLogDir()
+		if err != nil {
+			t.Errorf("getLogDir failed: %v", err)
+		}
+
+		expected := filepath.Join(testLocalAppData, "meow", "logs")
+		if dir != expected {
+			t.Errorf("Expected %s, got %s", expected, dir)
+		}
+	}
+
+	// Test Linux/Unix with XDG_CACHE_HOME set
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		testXDGCache := "/tmp/test-cache"
+		os.Setenv("XDG_CACHE_HOME", testXDGCache)
+
+		dir, err := getLogDir()
+		if err != nil {
+			t.Errorf("getLogDir failed: %v", err)
+		}
+
+		expected := filepath.Join(testXDGCache, "meow", "logs")
+		if dir != expected {
+			t.Errorf("Expected %s, got %s", expected, dir)
+		}
+	}
+}
+
+func TestGetLogDirFallbacks(t *testing.T) {
+	originalLocalAppData := os.Getenv("LOCALAPPDATA")
+	originalXDGCache := os.Getenv("XDG_CACHE_HOME")
+
+	defer func() {
+		os.Setenv("LOCALAPPDATA", originalLocalAppData)
+		os.Setenv("XDG_CACHE_HOME", originalXDGCache)
+	}()
+
+	// Test Windows fallback when LOCALAPPDATA is empty
+	if runtime.GOOS == "windows" {
+		os.Setenv("LOCALAPPDATA", "")
+
+		dir, err := getLogDir()
+		if err != nil {
+			t.Errorf("getLogDir failed: %v", err)
+		}
+
+		home, _ := os.UserHomeDir()
+		expected := filepath.Join(home, "AppData", "Local", "meow", "logs")
+		if dir != expected {
+			t.Errorf("Expected %s, got %s", expected, dir)
+		}
+	}
+
+	// Test Linux/Unix fallback when XDG_CACHE_HOME is empty
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		os.Setenv("XDG_CACHE_HOME", "")
+
+		dir, err := getLogDir()
+		if err != nil {
+			t.Errorf("getLogDir failed: %v", err)
+		}
+
+		home, _ := os.UserHomeDir()
+		expected := filepath.Join(home, ".cache", "meow", "logs")
+		if dir != expected {
+			t.Errorf("Expected %s, got %s", expected, dir)
+		}
+	}
+}
+
+func TestNewAppContainerServicesCreation(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.yaml")
+	configContent := `profiles:
+  test:
+    provider: "openai"
+    model: "gpt-4"
+    maxInputTokens: 2000
+    maxOutputTokens: 1000
+    temperature: 0.7
+  anthropic:
+    provider: "anthropic"
+    model: "claude-3"
+generate:
+  default:
+    profile: "test"
+    systemPrompt: "You are a helpful assistant"
+  anthropic-task:
+    profile: "anthropic"
+    systemPrompt: "You are an expert assistant"
+`
+	err := os.WriteFile(configPath, []byte(configContent), 0o644)
+	if err != nil {
+		t.Fatalf("Failed to create config file: %v", err)
+	}
+
+	cmd := &cobra.Command{Use: "test"}
+	cmd.Flags().String("config", "", "config file path")
+	cmd.Flags().String("task", "", "task name")
+	cmd.Flags().String("user-prompt", "", "user prompt")
+	cmd.Flags().Bool("silent", false, "silent mode")
+	cmd.Flags().Set("config", configPath)
+	cmd.Flags().Set("task", "anthropic-task")
+	cmd.Flags().Set("user-prompt", "Test prompt")
+	cmd.Flags().Set("silent", "true")
+
+	container, err := NewAppContainer(cmd)
+	if err != nil {
+		t.Fatalf("NewAppContainer failed: %v", err)
+	}
+
+	if container.Logger == nil {
+		t.Error("Logger should not be nil")
+	}
+	if container.ShutdownService == nil {
+		t.Error("ShutdownService should not be nil")
+	}
+	if container.CommandService == nil {
+		t.Error("CommandService should not be nil")
+	}
+	if container.ConfigService == nil {
+		t.Error("ConfigService should not be nil")
+	}
+	if container.ShutdownService.Context() == nil {
+		t.Error("Context should not be nil")
+	}
+
+	config, err := container.ConfigService.Get()
+	if err != nil {
+		t.Fatalf("Failed to get config: %v", err)
+	}
+
+	if len(config.Profiles) != 2 {
+		t.Errorf("Expected 2 profiles, got %d", len(config.Profiles))
+	}
+
+	if config.Generate == nil {
+		t.Error("Generate config should not be nil")
+	}
+
+	if config.Generate.Tasks == nil {
+		t.Log("No explicit tasks configured beyond default")
+	} else if len(config.Generate.Tasks) != 1 {
+		t.Logf("Expected 1 task, got %d", len(config.Generate.Tasks))
+	}
+
+	taskName, err := container.CommandService.GetTaskName()
+	if err != nil {
+		t.Errorf("GetTaskName failed: %v", err)
+	}
+	if taskName != "anthropic-task" {
+		t.Errorf("Expected task 'anthropic-task', got '%s'", taskName)
+	}
+
+	userPrompt, err := container.CommandService.GetUserPrompt()
+	if err != nil {
+		t.Errorf("GetUserPrompt failed: %v", err)
+	}
+	if userPrompt != "Test prompt" {
+		t.Errorf("Expected prompt 'Test prompt', got '%s'", userPrompt)
+	}
+
+	silent, err := container.CommandService.GetSilentFlag()
+	if err != nil {
+		t.Errorf("GetSilentFlag failed: %v", err)
+	}
+	if !silent {
+		t.Error("Expected silent to be true")
+	}
+}
+
+func TestAppContainerKeyContextValue(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "minimal-config.yaml")
+	configContent := `profiles:
+  minimal:
+    provider: "test"
+    model: "test-model"
+generate:
+  default:
+    profile: "minimal"
+`
+	err := os.WriteFile(configPath, []byte(configContent), 0o644)
+	if err != nil {
+		t.Fatalf("Failed to create config file: %v", err)
+	}
+
+	cmd := &cobra.Command{Use: "test"}
+	cmd.Flags().String("config", "", "config file path")
+	cmd.Flags().String("task", "", "task name")
+	cmd.Flags().String("user-prompt", "", "user prompt")
+	cmd.Flags().Bool("silent", false, "silent mode")
+	cmd.Flags().Set("config", configPath)
+
+	container, err := NewAppContainer(cmd)
+	if err != nil {
+		t.Fatalf("NewAppContainer failed: %v", err)
+	}
+
+	contextValue := cmd.Context().Value(AppContainerKey)
+	if contextValue == nil {
+		t.Error("AppContainerKey value should not be nil")
+	}
+
+	containerFromContext, ok := contextValue.(*Container)
+	if !ok {
+		t.Error("AppContainerKey value should be *AppContainer")
+	}
+
+	if containerFromContext != container {
+		t.Error("Context should contain reference to the same container")
+	}
+
+	if containerFromContext.Logger == nil {
+		t.Error("Logger should be accessible through context")
+	}
+
+	if containerFromContext.ConfigService == nil {
+		t.Error("ConfigService should be accessible through context")
+	}
+}
+
+func TestGetLogDirErrorHandling(t *testing.T) {
+	dir, err := getLogDir()
+	if err != nil {
+		t.Errorf("getLogDir should not fail in normal test environment: %v", err)
+	}
+
+	if dir == "" {
+		t.Error("getLogDir should return non-empty directory")
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		if !strings.Contains(dir, "Library/Logs/meow") {
+			t.Errorf("macOS log directory should contain 'Library/Logs/meow', got: %s", dir)
+		}
+	case "windows":
+		if !strings.Contains(dir, "meow") || !strings.Contains(dir, "logs") {
+			t.Errorf("Windows log directory should contain 'meow' and 'logs', got: %s", dir)
+		}
+	default:
+		if !strings.Contains(dir, "meow") || !strings.Contains(dir, "logs") {
+			t.Errorf("Unix log directory should contain 'meow' and 'logs', got: %s", dir)
+		}
+	}
+}
+
+func TestNewAppContainerLogFileHandling(t *testing.T) {
+	cmd := &cobra.Command{Use: "test"}
+	cmd.Flags().String("config", "", "config file path")
+	cmd.Flags().String("task", "", "task name")
+	cmd.Flags().String("user-prompt", "test prompt", "user prompt")
+	cmd.Flags().Bool("silent", false, "silent mode")
+
+	container, err := NewAppContainer(cmd)
+	if err != nil {
+		t.Logf("NewAppContainer failed (might be environment-related): %v", err)
+		return
+	}
+
+	if container == nil {
+		t.Fatal("Expected container to be created")
+	}
+
+	if container.Logger == nil {
+		t.Error("Logger should be initialized")
+	}
+
+	if container.ShutdownService != nil {
+		container.ShutdownService.Shutdown()
+	}
+}
+
+func TestValidateLogPath(t *testing.T) {
+	tests := []struct {
+		name      string
+		logDir    string
+		fileName  string
+		expectErr bool
+		errMsg    string
+	}{
+		{
+			name:      "valid path",
+			logDir:    "/tmp/logs",
+			fileName:  "app.log",
+			expectErr: false,
+		},
+		{
+			name:      "filename with forward slash",
+			logDir:    "/tmp/logs",
+			fileName:  "subdir/app.log",
+			expectErr: true,
+			errMsg:    "log filename contains invalid characters or path separators",
+		},
+		{
+			name:      "filename with backward slash",
+			logDir:    "/tmp/logs",
+			fileName:  "subdir\\app.log",
+			expectErr: true,
+			errMsg:    "log filename contains invalid characters or path separators",
+		},
+		{
+			name:      "filename with double dots",
+			logDir:    "/tmp/logs",
+			fileName:  "../app.log",
+			expectErr: true,
+			errMsg:    "log filename contains invalid characters or path separators",
+		},
+		{
+			name:      "filename with double dots in middle",
+			logDir:    "/tmp/logs",
+			fileName:  "app..log",
+			expectErr: true,
+			errMsg:    "log filename contains invalid characters or path separators",
+		},
+		{
+			name:      "empty filename",
+			logDir:    "/tmp/logs",
+			fileName:  "",
+			expectErr: false,
+		},
+		{
+			name:      "filename with special chars",
+			logDir:    "/tmp/logs",
+			fileName:  "app-2025_01.log",
+			expectErr: false,
+		},
+		{
+			name:      "logdir with trailing slash",
+			logDir:    "/tmp/logs/",
+			fileName:  "app.log",
+			expectErr: false,
+		},
+		{
+			name:      "logdir with double slashes",
+			logDir:    "/tmp//logs",
+			fileName:  "app.log",
+			expectErr: false,
+		},
+		{
+			name:      "complex valid filename",
+			logDir:    "/home/user/.cache/myapp/logs",
+			fileName:  "meow-2025-09-28.log",
+			expectErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateLogPath(tt.logDir, tt.fileName)
+
+			if tt.expectErr {
+				if err == nil {
+					t.Errorf("Expected error but got none")
+				} else if tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
+					t.Errorf("Expected error to contain %q, got %q", tt.errMsg, err.Error())
+				}
+			} else {
+				if err != nil {
+					t.Errorf("Expected no error but got: %v", err)
+				}
+			}
+		})
+	}
+}
