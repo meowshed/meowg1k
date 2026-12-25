@@ -1,0 +1,14 @@
+[package]
+name = "meowg1k"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.100"
+clap = { version = "4.5.54", features = ["derive"] }
+figment = { version = "0.10.19", features = ["toml", "env"] }
+reqwest = { version = "0.13.1", default-features = false, features = ["native-tls", "json", "stream"] }
+serde = { version = "1.0.228", features = ["derive"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio", "macros"] }
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "fs"] }
+tokio-util = { version = "0.7.18", features = ["io"] }
