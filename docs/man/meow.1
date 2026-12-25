@@ -1,0 +1,341 @@
+.\" docs/man/meow.1
+.TH MEOW 1 "2025-10-04" "meowg1k" "User Commands"
+.SH NAME
+meow \- your purr-sonal AI sidekick for the terminal
+.SH SYNOPSIS
+.B meow
+[\fIcommand\fR] [\fIflags\fR] [\fIarguments...\fR]
+.br
+For command\-specific flags, run:
+.B meow
+\fIcommand\fR \-\-help
+.SH DESCRIPTION
+.B meow
+is a fast, script\-friendly AI CLI designed for automation and scripting.
+It is built for CI/CD pipelines, Git hooks, and batch processing, not for
+interactive conversation. It transforms code and text into AI-enhanced
+results through a Unix-philosophy interface.
+.PP
+The tool supports multiple LLM providers through a configuration-driven
+approach using reusable profiles to simplify working with cloud models
+(Gemini, OpenAI, Anthropic, OpenRouter) and local inference (llama.cpp,
+OpenAI-compatible APIs).
+.PP
+Input can be provided via flags and/or piped through stdin. All behavior
+is controlled through version-controlled YAML configuration files.
+
+.SH COMMANDS
+.TP
+.B init
+Initialize a new meowg1k project configuration by creating a
+.B .meowg1k.yaml
+file with sensible defaults. Uses Google Gemini as the default provider.
+.TP
+.B generate
+Generate content based on a prompt and/or context provided via stdin.
+Supports predefined tasks and custom prompts. Works with all supported
+providers. Aliases: \fBgen\fR, \fBg\fR.
+.TP
+.B commit
+Generate commit messages based on staged changes or the difference between
+branches. Supports both regular commit mode (analyzing staged files) and
+squash commit mode (analyzing branch diffs). Alias: \fBc\fR.
+.TP
+.B pullrequest
+Generate Pull Request title and description based on the difference between
+your current branch and a base branch. Alias: \fBpr\fR.
+.TP
+.B version
+Show version information including build date and git commit hash.
+.TP
+.B completion
+Generate shell completion scripts for bash, zsh, fish, and PowerShell.
+
+.SH OPTIONS
+Global options available for all commands:
+.TP
+.BR \-\-config " " \fIFILE\fR
+Use a specific configuration file. When specified, ignores project and user
+configuration files completely. This overrides all other configuration sources.
+.TP
+.BR \-\-workspace " " \fIDIRECTORY\fR
+Specify the workspace root directory. Overrides automatic workspace detection.
+Useful for running commands from outside the project directory or in CI/CD
+environments.
+.TP
+.BR \-\-silent
+Enable silent mode. Suppresses progress indicators and non-essential output.
+Ideal for scripting and CI/CD pipelines where only the final result is needed.
+.TP
+.BR \-h , " \-\-help"
+Show help information for
+.B meow
+or a specific command.
+
+.SH PROVIDERS
+.TP
+.B gemini
+Google Gemini models. Requires
+.B MEOW_GEMINI_API_KEY
+environment variable.
+.TP
+.B openai
+OpenAI models (GPT\-4, GPT\-3.5, etc.). Requires
+.B MEOW_OPENAI_API_KEY
+environment variable.
+.TP
+.B openrouter
+OpenRouter aggregated models. Requires
+.B MEOW_OPENROUTER_API_KEY
+environment variable.
+.TP
+.B anthropic
+Anthropic Claude models. Requires
+.B MEOW_ANTHROPIC_API_KEY
+environment variable.
+.TP
+.B voyage
+Voyage AI embeddings (recommended by Anthropic). Requires
+.B MEOW_VOYAGE_API_KEY
+environment variable. Embeddings only.
+.TP
+.B llama
+Local llama.cpp HTTP server. Optionally uses
+.B MEOW_LLAMA_API_KEY
+environment variable. Requires explicit baseURL in profile.
+.TP
+.B openai\-compatible
+Custom OpenAI\-compatible APIs. Requires
+.B MEOW_OPENAI_COMPATIBLE_API_KEY
+environment variable and explicit baseURL.
+
+.SH ENVIRONMENT
+.TP
+.B MEOW_GEMINI_API_KEY
+API key for the Gemini provider.
+.TP
+.B MEOW_OPENAI_API_KEY
+API key for the OpenAI provider.
+.TP
+.B MEOW_OPENROUTER_API_KEY
+API key for the OpenRouter provider.
+.TP
+.B MEOW_ANTHROPIC_API_KEY
+API key for the Anthropic provider.
+.TP
+.B MEOW_VOYAGE_API_KEY
+API key for the Voyage AI provider (embeddings only).
+.TP
+.B MEOW_LLAMA_API_KEY
+Optional API key for the llama provider.
+.TP
+.B MEOW_OPENAI_COMPATIBLE_API_KEY
+API key for OpenAI\-compatible providers.
+
+.SH CONFIGURATION
+Configuration uses a hierarchical profile-based system. Files are read with
+this precedence (each subsequent location overrides the previous):
+.IP "1." 3
+User config:
+.B ~/.config/meowg1k/config.yaml
+(personal defaults)
+.IP "2."
+Project config:
+.B ./.meowg1k/config.yaml
+(recommended for team-shared settings, commit to repository)
+.IP "3."
+Explicit config via \fB\-\-config\fR flag
+.br
+(highest priority, overrides all others)
+.PP
+The configuration file has several top-level sections:
+.TP
+.B profiles
+Reusable provider configurations with model, timeout, rate limiting,
+.br
+and token caps.
+.TP
+.B filter
+Gitignore-style patterns to exclude files from analysis
+.br
+(for security and noise reduction).
+.TP
+.B summarize
+Map-phase configuration for commit and pr commands, with
+.br
+rule-based file-specific settings.
+.TP
+.B generate
+Configuration for the generate command, including predefined tasks.
+.TP
+.B commit
+Reduce-phase configuration for generating commit messages.
+.TP
+.B pr
+Reduce-phase configuration for generating PR descriptions.
+.PP
+See
+.BR meow\-config (5)
+for detailed configuration syntax and comprehensive examples.
+
+.SH EXAMPLES
+.SS Project Initialization
+Initialize a new project with default configuration:
+.PP
+.nf
+.B cd /path/to/project
+.B meow init
+.B export MEOW_GEMINI_API_KEY="your-api-key"
+.fi
+.PP
+Force overwrite existing configuration:
+.PP
+.nf
+.B meow init \-\-force
+.fi
+
+.SS Basic Generation
+Use a predefined task:
+.PP
+.nf
+.B cat main.go | meow generate \-t review
+.fi
+.PP
+Direct prompt generation:
+.PP
+.nf
+.B echo "Create a REST API" | meow generate \-u "Write Go code"
+.fi
+.PP
+Refactor code with custom prompt:
+.PP
+.nf
+.B cat service.py | meow g \-u "Add comprehensive error handling"
+.fi
+
+.SS Commit Message Generation
+Generate commit message from staged changes:
+.PP
+.nf
+.B git add .
+.B meow commit
+.fi
+.PP
+Provide developer intent:
+.PP
+.nf
+.B meow commit \-i "Fix user authentication bug"
+.fi
+.PP
+Generate squash commit message:
+.PP
+.nf
+.B meow commit \-\-target\-branch main
+.fi
+
+.SS Pull Request Description
+Generate PR description:
+.PP
+.nf
+.B meow pullrequest \-\-base main
+.fi
+.PP
+With developer intent:
+.PP
+.nf
+.B meow pullrequest \-b dev \-i "Add complete Stripe payment integration"
+.fi
+
+.SS Project Configuration
+Create
+.B ./.meowg1k/config.yaml
+with custom profiles and tasks:
+.PP
+.nf
+profiles:
+  fast:
+    provider: "gemini"
+  smart:
+    provider: "anthropic"
+    model: "claude-sonnet-4-5-20250929"
+
+generate:
+  default:
+    profile: "fast"
+  tasks:
+    security:
+      profile: "smart"
+      userPrompt: "Perform security analysis"
+
+commit:
+  profile: "smart"
+
+pr:
+  profile: "smart"
+.fi
+.PP
+Then use the configuration:
+.PP
+.nf
+.B cat auth.go | meow generate \-t security
+.B meow commit
+.B meow pr \-\-base main
+.fi
+
+.SH FILES
+.TP
+.B ~/.config/meowg1k/config.yaml
+User-level configuration file for personal defaults.
+.TP
+.B ./.meowg1k/config.yaml
+Project-level configuration file. Recommended for team-shared settings.
+Should be committed to version control.
+
+.SH EXIT STATUS
+Returns 0 on success, non-zero on error.
+
+.SH DESIGN PRINCIPLES
+.B meow
+is built on fundamental principles:
+.IP \[bu] 2
+\fBA Composable Engine:\fR Designed to be a reliable building block for larger
+automated systems, not a monolithic application.
+.IP \[bu]
+\fBTask Execution:\fR Executes discrete tasks with clear input/output, not
+conversational interaction.
+.IP \[bu]
+\fBNative Performance:\fR Single self-contained binary with zero runtime
+dependencies.
+.IP \[bu]
+\fBRadical Independence:\fR No vendor lock-in; switch providers with a config change.
+.IP \[bu]
+\fBLocal-First:\fR Can operate completely offline with local models.
+.IP \[bu]
+\fBConfiguration as Code:\fR All behavior defined in version-controllable YAML files.
+.IP \[bu]
+\fBSecurity by Design:\fR Never stores secrets; all official releases are
+cryptographically signed.
+.IP \[bu]
+\fBRadically Open:\fR All code including dependencies is open source.
+
+.SH SEE ALSO
+.BR meow\-init (1),
+.BR meow\-generate (1),
+.BR meow\-commit (1),
+.BR meow\-pullrequest (1),
+.BR meow\-version (1),
+.BR meow\-config (5),
+.BR meow\-security (7)
+.PP
+Full documentation:
+.br
+https://github.com/retran/meowg1k/tree/main/docs
+
+.SH AUTHORS
+Andrew Vasilyev <me@retran.me>
+
+.SH COPYRIGHT
+Copyright (c) 2025 Andrew Vasilyev.
+Licensed under the Apache License, Version 2.0.
+.PP
+Project page: https://github.com/retran/meowg1k
