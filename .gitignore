@@ -1,0 +1,63 @@
+/bin/
+/bin/**
+/dist/
+
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+*.coverprofile
+coverage.html
+
+/vendor/
+*.cache
+/pkg/mod/
+/root/.cache/go-build
+
+/*.lock.json
+/*.tgz
+/*.zip
+
+.vscode/
+/.history/
+.idea/
+/*.iml
+*.swp
+*~
+*.sublime-workspace
+*.sublime-project
+
+.DS_Store
+Thumbs.db
+desktop.ini
+
+*.log
+tmp/
+temp/
+*.tmp
+
+# Trace logs
+.meowg1k/logs/
+.meowg1k/project.*
+
+.env
+.env.local
+docker-compose.override.yml
+
+# Claude Code local overrides
+.claude/settings.local.json
+.claude/worktrees/
+
+# Rust. Cargo.lock is committed on purpose: meowg1k ships a binary, so the
+# build has to be reproducible and cargo-deny has to check the versions that
+# actually ship.
+/target/
+**/*.rs.bk
+proptest-regressions/
+
+# The workspace's own store: sessions, the cache, and the index.
+.meow/.data/

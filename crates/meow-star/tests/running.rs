@@ -1,0 +1,1142 @@
+// Copyright © 2025 The meowg1k Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The run phase: the handler context, the modules, and agents as values.
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use meow_agent::Engine;
+use meow_core::Usage;
+use meow_core::view::{LiveKind, Output, ViewEvent};
+use meow_llm::{Capabilities, LlmError, Provider, Request, Response, Structured, ToolCall};
+use meow_star::port::{Ask, AskError, Events, Session, Stdin};
+use meow_star::{Ports, Runtime, Workspace, load};
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+/// Keeps everything a handler wrote, so a test can read it back.
+#[derive(Debug, Default)]
+struct Recorder(Mutex<Vec<String>>);
+
+impl Recorder {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn push(&self, kind: &str, text: &str) {
+        self.0.lock().unwrap().push(format!("{kind}: {text}"));
+    }
+}
+
+impl Events for Recorder {
+    fn event(&self, event: ViewEvent) {
+        // Only what a handler said: the engine's own events have their own
+        // tests, and mixing them in here would make every assertion depend on
+        // how many progress ticks happened to fire.
+        let ViewEvent::Live(LiveKind::Output(output)) = event else {
+            return;
+        };
+        let text = match &output {
+            Output::Write { text }
+            | Output::Markdown { text }
+            | Output::Note { text }
+            | Output::Warn { text }
+            | Output::Error { text }
+            | Output::Step { text }
+            | Output::Diff { patch: text } => text.clone(),
+            Output::Table { columns, rows } => format!("{columns:?} {rows:?}"),
+            Output::Finding {
+                severity,
+                location,
+                summary,
+            } => format!("{severity} {location} {summary}"),
+            Output::Json { value } => value.to_string(),
+        };
+        self.push(output.call(), &text);
+    }
+}
+
+/// Answers every question the same way.
+#[derive(Debug)]
+struct Willing(String);
+
+impl Ask for Willing {
+    fn text(&self, _prompt: &str, _default: Option<&str>) -> Result<String, AskError> {
+        Ok(self.0.clone())
+    }
+    fn confirm(&self, _prompt: &str, _default: bool) -> Result<bool, AskError> {
+        Ok(true)
+    }
+    fn select(&self, _prompt: &str, _choices: &[String]) -> Result<String, AskError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Something was piped in.
+#[derive(Debug)]
+struct Piped(String);
+
+impl Stdin for Piped {
+    fn is_piped(&self) -> bool {
+        true
+    }
+    fn read(&self) -> std::io::Result<String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A model that says what the test told it to say.
+#[derive(Debug, Default)]
+struct Scripted {
+    turns: Mutex<Vec<Response>>,
+    seen: Mutex<Vec<Request>>,
+}
+
+impl Scripted {
+    fn new(turns: Vec<Response>) -> Self {
+        Self {
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn tool_names_offered(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .first()
+            .map(|r| r.tools.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn said(text: &str) -> Response {
+    Response {
+        text: text.to_owned(),
+        thinking: None,
+        tool_calls: Vec::new(),
+        usage: Some(Usage {
+            prompt: 10,
+            completion: 5,
+            cached: None,
+            cost_micros: None,
+        }),
+        value: None,
+    }
+}
+
+fn calls(name: &str, arguments: &str) -> Response {
+    Response {
+        text: String::new(),
+        thinking: None,
+        tool_calls: vec![ToolCall {
+            id: "1".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        }],
+        usage: None,
+        value: None,
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: false,
+            tools: true,
+            structured: Structured::Native,
+            embeddings: false,
+        }
+    }
+
+    async fn generate(
+        &self,
+        request: &Request,
+        _cancel: &CancellationToken,
+    ) -> Result<Response, LlmError> {
+        self.seen.lock().unwrap().push(request.clone());
+        let mut turns = self.turns.lock().unwrap();
+        if turns.is_empty() {
+            return Ok(said(""));
+        }
+        Ok(turns.remove(0))
+    }
+
+    async fn embed(
+        &self,
+        _texts: &[String],
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>, LlmError> {
+        Err(LlmError::Unsupported {
+            provider: "scripted".to_owned(),
+            capability: "embeddings",
+        })
+    }
+}
+
+/// A workspace, a runtime over it, and the recorder its output went to.
+struct Harness {
+    _dir: TempDir,
+    runtime: Arc<Runtime>,
+    out: Arc<Recorder>,
+    provider: Arc<Scripted>,
+}
+
+fn harness(files: &[(&str, &str)], turns: Vec<Response>) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in files {
+        let path = dir.path().join(".meow").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    let workspace = Workspace::at(dir.path());
+    let loaded = load(&workspace).unwrap();
+
+    let out = Arc::new(Recorder::default());
+    let provider = Arc::new(Scripted::new(turns));
+
+    let runtime = Arc::new(Runtime::new(
+        loaded,
+        workspace,
+        // One engine per declared provider, keyed by the name a model gives it.
+        std::iter::once((
+            "p".to_owned(),
+            Arc::new(Engine::new(Arc::clone(&provider) as Arc<dyn Provider>)),
+        ))
+        .collect(),
+        tokio::runtime::Handle::current(),
+        Ports {
+            events: Arc::clone(&out) as Arc<dyn Events>,
+            ask: Arc::new(Willing("yes".to_owned())) as Arc<dyn Ask>,
+            stdin: Arc::new(Piped("piped text".to_owned())) as Arc<dyn Stdin>,
+            session: Arc::new(meow_star::port::quiet::Memory::new("s-1")) as Arc<dyn Session>,
+            approve: None,
+            dry_run: false,
+            search: Arc::new(meow_star::port::quiet::NoIndex),
+        },
+        CancellationToken::new(),
+    ));
+
+    Harness {
+        _dir: dir,
+        runtime,
+        out,
+        provider,
+    }
+}
+
+fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
+}
+
+const MODELS: &str = r#"
+meow.provider(name = "p", kind = "anthropic")
+meow.model(name = "fast", provider = "p", id = "m", context = 100000, max_output = 4096)
+"#;
+
+/// Run a handler off the reactor, the way the binary does.
+async fn call(runtime: &Arc<Runtime>, name: &str, given: Map<String, Value>) -> String {
+    let runtime = Arc::clone(runtime);
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || runtime.run_command(&name, &given))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Run a handler and keep the failure.
+async fn fails(runtime: &Arc<Runtime>, name: &str) -> String {
+    let runtime = Arc::clone(runtime);
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || runtime.run_command(&name, &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+}
+
+/// [R-STAR-020] the context has exactly six members and `cancelled()`
+#[tokio::test(flavor = "multi_thread")]
+async fn the_context_has_six_members_and_cancelled() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def handler(ctx):
+    ctx.out.write(",".join(sorted(dir(ctx))))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "look at ctx", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        ["write: args,ask,cancelled,out,session,stdin,workspace"],
+        "the context is not the six members plus cancelled()"
+    );
+}
+
+/// [R-STAR-020] each member does what it says
+#[tokio::test(flavor = "multi_thread")]
+async fn every_context_member_works() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def handler(ctx):
+    ctx.out.note("target=%s" % ctx.args.target)
+    ctx.out.warn("stdin piped: %s" % ctx.stdin.is_piped())
+    ctx.out.write(ctx.stdin.read())
+    ctx.out.step(ctx.ask.text("who?"))
+    ctx.out.markdown("id " + ctx.session.id())
+    ctx.session.set("plan", ["a", "b"])
+    ctx.out.finding("high", "x.star:1", str(ctx.session.get("plan")))
+    return ctx.workspace
+
+meow.command(meow.tool(
+    name = "probe",
+    about = "use every member",
+    run = handler,
+    args = {{"target": meow.arg.string()}},
+))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let returned = call(&h.runtime, "probe", args(&[("target", json!("src"))])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        [
+            "note: target=src",
+            "warn: stdin piped: True",
+            "write: piped text",
+            "step: yes",
+            "markdown: id s-1",
+            "finding: high x.star:1 [\"a\", \"b\"]",
+        ]
+    );
+    assert!(Path::new(&returned).is_absolute(), "{returned}");
+}
+
+/// [R-STAR-021] a capability is reached with `load`, not off the context
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capability_is_loaded_rather_than_a_context_member() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//path", "join", "base")
+{MODELS}
+
+def handler(ctx):
+    ctx.out.write(base(join("a", "b", "c.star")))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "use a module", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(h.out.lines(), ["write: c.star"]);
+}
+
+/// [R-STAR-030] a declaration inside a handler fails
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_may_not_declare_anything() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def handler(ctx):
+    meow.provider(name = "sneaky", kind = "anthropic")
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "declare late", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let error = fails(&h.runtime, "probe").await;
+
+    assert!(
+        error.contains("only be called while .meow/ is being loaded"),
+        "{error}"
+    );
+    assert!(h.runtime.registry().provider("sneaky").is_none());
+}
+
+/// [R-STAR-011] a tool inside an agent loop sees the same modules, behaving the
+/// same way, as a handler called from the command line
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_in_an_agent_loop_sees_the_same_modules() {
+    let source = format!(
+        r#"load("@std//path", "base")
+{MODELS}
+
+def shorten(ctx):
+    return base(ctx.args.path)
+
+shorten_tool = meow.tool(
+    name = "shorten",
+    about = "the last segment of a path",
+    run = shorten,
+    args = {{"path": meow.arg.string()}},
+)
+
+meow.command(shorten_tool)
+meow.command(meow.agent(
+    name = "helper",
+    model = "fast",
+    system = "use the tool",
+    tools = [shorten_tool],
+))
+"#
+    );
+
+    let direct = harness(&[("meow.star", &source)], Vec::new());
+    let from_cli = call(
+        &direct.runtime,
+        "shorten",
+        args(&[("path", json!("a/b/c.star"))]),
+    )
+    .await;
+    assert_eq!(from_cli, "c.star");
+
+    let looped = harness(
+        &[("meow.star", &source)],
+        vec![
+            calls("shorten", r#"{"path": "a/b/c.star"}"#),
+            said("the file is c.star"),
+        ],
+    );
+    let from_loop = call(
+        &looped.runtime,
+        "helper",
+        args(&[("task", json!("shorten it"))]),
+    )
+    .await;
+
+    assert_eq!(from_loop, "the file is c.star");
+    assert_eq!(looped.provider.tool_names_offered(), ["shorten"]);
+}
+
+/// [R-STAR-041] an agent goes in another agent's tools list, and is offered to
+/// the model the same way a tool is
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_usable_where_a_tool_is() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+inner = meow.agent(name = "inner", model = "fast", system = "answer")
+
+meow.command(meow.agent(
+    name = "outer",
+    model = "fast",
+    system = "delegate",
+    tools = [inner],
+))
+"#
+            ),
+        )],
+        vec![said("done")],
+    );
+
+    call(&h.runtime, "outer", args(&[("task", json!("go"))])).await;
+
+    assert_eq!(
+        h.provider.tool_names_offered(),
+        ["inner"],
+        "an agent was not offered as a tool"
+    );
+}
+
+/// [R-STAR-042] a run returns the whole outcome, not a bare string
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_returns_text_stop_and_usage() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+helper = meow.agent(name = "helper", model = "fast", system = "answer")
+
+def handler(ctx):
+    r = helper.run("what is it")
+    ctx.out.write(r.text)
+    ctx.out.note(r.stop)
+    ctx.out.warn(str(r.ok))
+    ctx.out.step("%d/%d" % (r.usage.prompt, r.usage.completion))
+    ctx.out.markdown(r.session)
+    ctx.out.finding("low", "steps", str(len(r.steps)))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "run an agent", run = handler))
+"#
+            ),
+        )],
+        vec![said("it is a cat")],
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        [
+            "write: it is a cat",
+            "note: finished",
+            "warn: True",
+            "step: 10/5",
+            "markdown: s-1",
+            "finding: low steps 1",
+        ]
+    );
+}
+
+/// [R-STAR-043] `call` builds an invocation, and `meow.parallel` takes a list
+/// of them, in order
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_takes_invocations_and_keeps_their_order() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+helper = meow.agent(name = "helper", model = "fast", system = "answer")
+
+def handler(ctx):
+    results = meow.parallel([helper.call("one"), helper.call("two")])
+    for r in results:
+        ctx.out.write(r.text)
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "fan out", run = handler))
+"#
+            ),
+        )],
+        vec![said("first"), said("second")],
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(h.out.lines(), ["write: first", "write: second"]);
+}
+
+/// [R-STAR-044] a Starlark function is refused, with the reason
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_refuses_a_starlark_function() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def work():
+    return 1
+
+def handler(ctx):
+    return str(meow.parallel([work]))
+
+meow.command(meow.tool(name = "probe", about = "fan out wrongly", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let error = fails(&h.runtime, "probe").await;
+
+    assert!(error.contains("agent.call"), "{error}");
+    assert!(
+        error.contains("cannot be one"),
+        "the reason is missing: {error}"
+    );
+}
+
+/// [R-STAR-081] a builtin that runs an agent blocks and returns a value, with
+/// no future or callback in sight
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_builtin_returns_a_value_not_a_future() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+helper = meow.agent(name = "helper", model = "fast", system = "answer")
+
+def handler(ctx):
+    # The run has already finished by the time this line returns, which is
+    # what makes reading `.text` on the next line work at all.
+    r = helper.run("go")
+    ctx.out.write(type(r.text))
+    ctx.out.note(r.text)
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "block on a run", run = handler))
+"#
+            ),
+        )],
+        vec![said("answered")],
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(h.out.lines(), ["write: string", "note: answered"]);
+}
+
+/// A tool value runs directly, which is what replaced `ctx.run("name", ...)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_value_runs_by_itself() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def double(ctx):
+    return str(ctx.args.n * 2)
+
+doubler = meow.tool(
+    name = "double",
+    about = "twice",
+    run = double,
+    args = {{"n": meow.arg.int()}},
+)
+
+def handler(ctx):
+    ctx.out.write(doubler.run(n = 21))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "call a tool", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(h.out.lines(), ["write: 42"]);
+}
+
+/// [R-TUI-050] ctx.ask has exactly text, confirm, and select
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_ask_has_exactly_three_calls() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def handler(ctx):
+    ctx.out.write(",".join(sorted(dir(ctx.ask))))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "look at ask", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(h.out.lines(), ["write: confirm,select,text"]);
+}
+
+/// [R-TUI-041] ctx.out has exactly the ten calls the spec fixes it at
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_out_has_exactly_ten_calls() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{MODELS}
+def handler(ctx):
+    ctx.out.write(",".join(sorted(dir(ctx.out))))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "look at out", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+    assert_eq!(
+        h.out.lines(),
+        ["write: diff,error,finding,json,markdown,note,step,table,warn,write"],
+        "ctx.out is not the ten semantic calls"
+    );
+}
+
+/// `@std//fs` reads and writes inside the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_reads_and_writes_inside_the_workspace() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//fs", "read", "write", "append", "exists", "glob", "mkdir", "remove")
+{MODELS}
+
+def handler(ctx):
+    write("notes/a.txt", "first\n")
+    append("notes/a.txt", "second\n")
+    ctx.out.write(read("notes/a.txt").strip())
+    ctx.out.note(str(exists("notes/a.txt")))
+    mkdir("notes/deep")
+    write("notes/deep/b.txt", "x")
+    ctx.out.step(",".join(glob("notes/**/*.txt")))
+    remove("notes/a.txt")
+    ctx.out.warn(str(exists("notes/a.txt")))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "use fs", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        [
+            "write: first\nsecond",
+            "note: True",
+            "step: notes/a.txt,notes/deep/b.txt",
+            "warn: False",
+        ]
+    );
+}
+
+/// A path that leaves the workspace is refused, whichever way it is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_refuses_a_path_outside_the_workspace() {
+    for (call_text, expected) in [
+        (r#"read("../secret.txt")"#, "climbs out"),
+        (r#"write("../secret.txt", "x")"#, "climbs out"),
+        // Rooted with no drive letter: absolute on Unix, and on Windows
+        // neither absolute nor workspace-relative, which is the case a check
+        // written only against `is_absolute` lets through.
+        (r#"read("/etc/hosts")"#, "outside the workspace"),
+    ] {
+        let h = harness(
+            &[(
+                "meow.star",
+                &format!(
+                    r#"load("@std//fs", "read", "write")
+{MODELS}
+
+def handler(ctx):
+    return str({call_text})
+
+meow.command(meow.tool(name = "probe", about = "escape", run = handler))
+"#
+                ),
+            )],
+            Vec::new(),
+        );
+
+        let runtime = Arc::clone(&h.runtime);
+        let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(expected), "`{call_text}` gave: {error}");
+    }
+}
+
+/// `fs.remove` will not delete the workspace or the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_remove_will_not_take_the_workspace_or_the_store() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//fs", "remove")
+{MODELS}
+
+def handler(ctx):
+    remove(".meow/.data")
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "delete the store", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("not something `fs.remove` will delete"),
+        "{error}"
+    );
+}
+
+/// `@std//shell` runs a command and reports what it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_runs_a_command_and_reports_it() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//shell", "run", "capture", "which")
+{MODELS}
+
+def handler(ctx):
+    ctx.out.write(run(["echo", "hello"]).strip())
+    r = capture(["sh", "-c", "exit 3"])
+    ctx.out.note("%d %s" % (r.code, r.ok))
+    ctx.out.step(str(which("nonesuch-program-xyz") == None))
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "use shell", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        ["write: hello", "note: 3 False", "step: True"]
+    );
+}
+
+/// A command is a list of words, never a string for a shell to split.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_refuses_a_command_as_one_string() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//shell", "run")
+{MODELS}
+
+def handler(ctx):
+    return run("echo hello && rm -rf /")
+
+meow.command(meow.tool(name = "probe", about = "one string", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("takes a list of words"), "{error}");
+    assert!(
+        error.contains("never saw the shape of"),
+        "the reason is missing: {error}"
+    );
+}
+
+/// A command that will not finish is killed rather than waited on.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_kills_a_command_that_overruns() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"load("@std//shell", "run")
+{MODELS}
+
+def handler(ctx):
+    return run(["sleep", "30"], timeout_secs = 1)
+
+meow.command(meow.tool(name = "probe", about = "hang", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("did not finish in 1 seconds"), "{error}");
+}
+
+/// [R-STAR-084] a capability module is loadable during declaration and
+/// refuses to be called there
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_and_shell_refuse_to_run_during_declaration() {
+    for (module, symbol, call_text) in [
+        ("fs", "read", r#"read("a.txt")"#),
+        ("shell", "run", r#"run(["echo", "x"])"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".meow");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("meow.star"),
+            format!("load(\"@std//{module}\", \"{symbol}\")\n{call_text}\n"),
+        )
+        .unwrap();
+
+        let error = meow_star::load(&Workspace::at(dir.path()))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("not available while .meow/ is being loaded"),
+            "@std//{module} ran during declaration: {error}"
+        );
+    }
+}
+
+/// Turn a harness's workspace into a git repository with one commit.
+///
+/// A real repository rather than a fake one: `@std//git` shells out to the
+/// user's own `git`, and a test against a stub would check the stub's idea of
+/// what `--porcelain` prints.
+fn make_repo(dir: &std::path::Path) {
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+
+    run(&["init", "--initial-branch=main"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("README.md"), "# a project\n").unwrap();
+    // The workspace's own configuration is under version control and its
+    // store is not, which is what a real one looks like. Leaving `.meow/`
+    // untracked would put it in every `status` these tests read.
+    std::fs::write(dir.join(".gitignore"), ".meow/.data/\n").unwrap();
+    run(&["add", "README.md", ".gitignore", ".meow"]);
+    run(&["commit", "-m", "first"]);
+}
+
+const GIT_WORKSPACE: &str = r#"
+load("@std//git", "diff", "status", "log", "show", "branch", "stage", "commit")
+load("@std//fs", "write")
+
+meow.provider(name = "p", kind = "anthropic")
+meow.model(name = "fast", provider = "p", id = "m", context = 100000, max_output = 4096)
+"#;
+
+/// `@std//git` reads a repository through the program that owns it.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_reads_the_repository() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{GIT_WORKSPACE}
+def handler(ctx):
+    ctx.out.write(branch())
+    ctx.out.note(log(limit = 1).strip().split(" ", 1)[1])
+
+    write("new.txt", "hello\n")
+    ctx.out.step(status().strip())
+
+    stage(["new.txt"])
+    ctx.out.markdown("staged" if "new.txt" in diff() else "missing")
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "read git", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+    make_repo(h.runtime.workspace().root());
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    assert_eq!(
+        h.out.lines(),
+        [
+            "write: main",
+            "note: first",
+            "step: ?? new.txt",
+            "markdown: staged",
+        ]
+    );
+}
+
+/// `git.commit` takes only what is staged, and hands back the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_commits_only_what_is_staged() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{GIT_WORKSPACE}
+def handler(ctx):
+    write("staged.txt", "in\n")
+    write("loose.txt", "out\n")
+    stage(["staged.txt"])
+
+    sha = commit("add staged.txt")
+    ctx.out.write(str(len(sha) > 0))
+    ctx.out.note(show(sha).strip().split("\n")[0][:6])
+    # The loose file is still untracked, which is the point.
+    ctx.out.step(status().strip())
+    return ""
+
+meow.command(meow.tool(name = "probe", about = "commit", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+    make_repo(h.runtime.workspace().root());
+
+    call(&h.runtime, "probe", args(&[])).await;
+
+    let lines = h.out.lines();
+    assert_eq!(lines[0], "write: True");
+    assert_eq!(lines[1], "note: commit");
+    assert_eq!(lines[2], "step: ?? loose.txt");
+}
+
+/// A value that would be read as an option is refused rather than passed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_refuses_a_value_that_looks_like_an_option() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{GIT_WORKSPACE}
+def handler(ctx):
+    return show("--upload-pack=touch owned")
+
+meow.command(meow.tool(name = "probe", about = "smuggle a flag", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+    make_repo(h.runtime.workspace().root());
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("may not begin with `-`"), "{error}");
+    assert!(error.contains("would read"), "{error}");
+}
+
+/// A `git` that fails says what it said, with the command that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_reports_what_the_program_said() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{GIT_WORKSPACE}
+def handler(ctx):
+    return show("nonesuch-revision")
+
+meow.command(meow.tool(name = "probe", about = "bad revision", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+    make_repo(h.runtime.workspace().root());
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("git --no-pager show nonesuch-revision"),
+        "{error}"
+    );
+    assert!(error.contains("exited"), "{error}");
+}
+
+/// An empty commit message is refused before `git` is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_refuses_an_empty_commit_message() {
+    let h = harness(
+        &[(
+            "meow.star",
+            &format!(
+                r#"{GIT_WORKSPACE}
+def handler(ctx):
+    return commit("   ")
+
+meow.command(meow.tool(name = "probe", about = "empty message", run = handler))
+"#
+            ),
+        )],
+        Vec::new(),
+    );
+    make_repo(h.runtime.workspace().root());
+
+    let runtime = Arc::clone(&h.runtime);
+    let error = tokio::task::spawn_blocking(move || runtime.run_command("probe", &Map::new()))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("needs a message"), "{error}");
+}
