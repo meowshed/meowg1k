@@ -1,5 +1,11 @@
 # meowg1k
 
+> [!WARNING]
+> **This project is closed.** meowg1k is no longer developed: there will be no
+> new releases, fixes or security updates, and the repository is kept as a
+> read-only archive. Use [Pi](https://github.com/earendil-works/pi) instead, a
+> coding agent you can script and extend.
+
 A CLI you write yourself. `meow` supplies the runtime - model providers,
 sessions, budgets, a policy layer, semantic search, and a terminal UI - and you
 supply the commands, in Starlark, in a `.meow/` directory beside your code.
